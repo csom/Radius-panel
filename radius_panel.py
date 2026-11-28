@@ -518,7 +518,8 @@ TR_DOC = {
     "eller för MAB/iPSK       WPA2 Personal + RADIUS MAC-autentisering, MAC-format aabbccddeeff": "or for MAB/iPSK         WPA2 Personal + RADIUS MAC authentication, MAC format aabbccddeeff",
     "Autentiseringsserver     ": "Authentication server    ", "port 1812, delad hemlighet": "port 1812, shared secret", "Accounting               På, ": "Accounting               On, ",
     "# CA som klientcertifikaten måste vara utfärdade av": "# CA that the client certificates must be issued by",
-    "# certifikatets CN måste vara samma som identiteten": "# the certificate CN must match the identity", "# se steget om CRL": "# see the CRL step",
+    "# certifikatets CN måste vara samma som identiteten": "# the certificate CN must match the identity",
+    "# EAP-TLS har ingen tunnel, raden finns för enhetlighet med peap/ttls": "# EAP-TLS has no tunnel, the line is there for consistency with peap/ttls", "# se steget om CRL": "# see the CRL step",
     "# viktigt: standard är rlm_sql_null, som inte gör något": "# important: the default is rlm_sql_null, which does nothing",
     "# eller ett nät, t.ex. 10.0.0.0/24": "# or a network, e.g. 10.0.0.0/24", "# samma hash som raden ovan": "# same hash as the line above",
     "# eller auth=PAP": "# or auth=PAP", "# tomt om nyckeln är okrypterad, som från CA-hanteraren": "# empty if the key is unencrypted, as from the CA manager",
@@ -2002,7 +2003,7 @@ openssl pkey -pubout -in @KEY@ | openssl sha256      # samma hash som raden ovan
             eapconf += ["        check_cert_cn = %{User-Name}    # certifikatets CN måste vara samma som identiteten"]
         eapconf += ["    }"]
         if o["eaptls"]:
-            eapconf += ["    tls {", "        tls = tls-common", "    }"]
+            eapconf += ["    tls {", "        tls = tls-common", "        copy_request_to_tunnel = yes   # EAP-TLS har ingen tunnel, raden finns för enhetlighet med peap/ttls", "    }"]
         if o["peap"]:
             for m in ("peap", "ttls"):
                 eapconf += [f"    {m} {{", "        tls = @TLSREF@", "        default_eap_type = mschapv2",
@@ -2330,7 +2331,7 @@ def _eap_module_file(o, P):
         L += ["\t\tcheck_cert_cn = %{User-Name}"]
     L += ["\t\tcache {", "\t\t\tenable = no", "\t\t}", "\t\tverify {", "\t\t}", "\t\tocsp {", "\t\t\tenable = no", "\t\t}", "\t}"]
     if o["eaptls"]:
-        L += ["", "\ttls {", "\t\ttls = tls-common", "\t}"]
+        L += ["", "\ttls {", "\t\ttls = tls-common", "\t\tcopy_request_to_tunnel = yes\t# EAP-TLS har ingen tunnel, raden finns för enhetlighet med peap/ttls", "\t}"]
     if o["peap"]:
         for m in ("ttls", "peap"):
             L += ["", f"\t{m} {{", "\t\ttls = tls-common", "\t\tdefault_eap_type = mschapv2", "\t\tcopy_request_to_tunnel = yes",
