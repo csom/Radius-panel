@@ -39,6 +39,7 @@ Disabled users are protected with `Fall-Through := No` so that the rule cannot o
 ### NAS clients
 - Manage the `nas` table (`read_clients = yes`): IP address, network or hostname, shared secret, type and description
 - CIDR entries are supported, which is useful for a whole access-point subnet
+- Restart FreeRADIUS from the panel: a button in the header, and a dialog after every NAS change (FreeRADIUS reads NAS clients only at startup). The configuration is checked with `freeradius -XC` first, and the restart is skipped if the check fails. The header button is marked when NAS clients have changed since FreeRADIUS started
 
 ### Sessions and disconnect (CoA)
 - Active and historical sessions from `radacct` with paging, time-range filters and search by user, MAC, IP or NAS
@@ -175,6 +176,8 @@ The shared secret is looked up in the `nas` table first (exact address or contai
 | `EAP_CRL_DIR` | empty | Directory with CA certificates and CRLs for `check_crl` |
 | `EAP_SERVER_NAME` | empty | DNS name in the server certificate SAN, shown in client-profile examples |
 | `EAP_TTLS_CERT` / `EAP_TTLS_KEY` | empty | Separate server certificate for PEAP/TTLS |
+| `FR_RESTART_COMMAND` | `sudo -n systemctl restart $FR_SERVICE` | Command for the restart button. Empty list hides the button. `sudo -n` is skipped when the panel runs as root |
+| `FR_CHECK_COMMAND` | `sudo -n $FR_SERVICE -XC` | Configuration check before restarting. Empty list skips the check |
 
 The guide and `install.sh` derive RHEL or Debian paths automatically from the operating system you select on the database tab.
 
@@ -271,6 +274,7 @@ UniFi and other hostapd-based APs only support Disconnect, not the Cisco CoA mod
 - `Cleartext-Password` and iPSK keys are stored readable in the database, as FreeRADIUS and the NAS require
 - The stock FreeRADIUS post-auth query stores PAP passwords in `radpostauth`. The "do not store passwords" option removes this
 - Passwords are never written to the audit log
+- The restart button runs through sudo. `install.sh` (systemd service option) adds `/etc/sudoers.d/radius-panel`, which allows the `radpanel` user exactly two commands: `systemctl restart <service>` and `<service> -XC`. If the rule is missing, the panel shows the line to add
 
 ---
 

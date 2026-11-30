@@ -74,13 +74,19 @@ EAP_SERVER_NAME = ""                                  # the DNS name in the serv
 EAP_TTLS_CERT   = ""                                  # separate server certificate for TTLS/PEAP, e.g. FR_CONF_DIR + "/certs/ttls.pem" (empty = same as above)
 EAP_TTLS_KEY    = ""                                  # the key for EAP_TTLS_CERT
 
+# Restarting FreeRADIUS from the panel (header button and the dialog after NAS changes).
+# The panel user needs permission: install.sh adds a sudoers rule for the radpanel user (see the guide).
+# When the panel itself runs as root, the "sudo -n" prefix is skipped. Empty list = no restart button.
+FR_RESTART_COMMAND = ["sudo", "-n", "systemctl", "restart", FR_SERVICE]
+FR_CHECK_COMMAND   = ["sudo", "-n", FR_SERVICE, "-XC"]   # config check before restarting; empty list = no check
+
 # Audit log (append-only)
 AUDIT_LOG = "radius_audit.log"
 
 # ═════════════════════════════════ END OF SETTINGS ═════════════════════════════════════
 
 import base64, decimal, hashlib, hmac, http.cookies, http.server, ipaddress, json, os, re
-import secrets, struct, sys, threading, time, urllib.parse
+import secrets, shutil, struct, subprocess, sys, threading, time, urllib.parse
 from datetime import date, datetime, timedelta
 
 T = dict(TABLES)
@@ -312,6 +318,24 @@ TR_EN = {
     "NAS skapad": "NAS created", "NAS uppdaterad": "NAS updated", "NAS borttagen": "NAS deleted", "session stängd": "session closed",
     "avautentisering": "disconnect", "avautentisering nekad": "disconnect rejected", "standardregel på": "default rule on",
     "standardregel av": "default rule off", "inloggning": "login", "misslyckad inloggning": "failed login",
+    # Restarting FreeRADIUS
+    "Starta om FreeRADIUS": "Restart FreeRADIUS", "Starta om nu": "Restart now", "Startar om…": "Restarting…", "Försök igen": "Try again",
+    "Senare": "Later", "Igång": "Running", "Startar": "Starting", "Har stoppats av ett fel": "Stopped by an error", "Stoppad": "Stopped",
+    "Status okänd": "Status unknown", "FreeRADIUS startades om.": "FreeRADIUS was restarted.",
+    "Starta om FreeRADIUS – NAS-klienter har ändrats sedan start": "Restart FreeRADIUS – NAS clients have changed since it started",
+    "FreeRADIUS läser NAS-klienterna bara vid start. Ändringen gäller efter en omstart.": "FreeRADIUS reads the NAS clients only at startup. The change takes effect after a restart.",
+    "NAS-klienter har ändrats sedan FreeRADIUS startade.": "NAS clients have changed since FreeRADIUS started.",
+    "Konfigurationen kontrolleras först. Om den innehåller fel startas FreeRADIUS inte om.": "The configuration is checked first. If it contains errors, FreeRADIUS is not restarted.",
+    "Under omstarten, några sekunder, besvaras inga RADIUS-förfrågningar. Switchar och accesspunkter skickar om, men pågående EAP-inloggningar kan behöva börja om.": "During the restart, a few seconds, no RADIUS requests are answered. Switches and access points retry, but EAP logins in progress may have to start over.",
+    "NAS-klienten sparades.": "The NAS client was saved.", "NAS-klienten lades till.": "The NAS client was added.",
+    "i mods-available/sql, och bara vid start. Starta om FreeRADIUS efter ändringar.": "in mods-available/sql, and only at startup. Restart FreeRADIUS after changes.",
+    "Omstart från panelen är avstängd. Sätt FR_RESTART_COMMAND överst i radius_panel.py.": "Restarting from the panel is turned off. Set FR_RESTART_COMMAND at the top of radius_panel.py.",
+    "FreeRADIUS startas redan om.": "FreeRADIUS is already being restarted.",
+    "Konfigurationen godkändes inte, så FreeRADIUS startades inte om. Rätta felet nedan och försök igen.": "The configuration was not accepted, so FreeRADIUS was not restarted. Fix the error below and try again.",
+    "Omstarten misslyckades.": "The restart failed.",
+    "Panelen saknar behörighet att köra kommandot. Lägg till regeln nedan i /etc/sudoers.d/radius-panel med sudo visudo -f /etc/sudoers.d/radius-panel och försök igen.": "The panel is not allowed to run the command. Add the rule below to /etc/sudoers.d/radius-panel with sudo visudo -f /etc/sudoers.d/radius-panel and try again.",
+    "FreeRADIUS omstartad": "FreeRADIUS restarted", "omstart av FreeRADIUS avbruten": "FreeRADIUS restart cancelled",
+    "omstart av FreeRADIUS misslyckades": "FreeRADIUS restart failed",
     # Server error messages (fixed)
     "Fel användarnamn eller lösenord.": "Wrong username or password.", "Okänt anrop.": "Unknown request.", "Ogiltig JSON.": "Invalid JSON.",
     "Sidan finns inte.": "Page not found.", "Saknar X-Requested-With.": "Missing X-Requested-With.", "För stor förfrågan.": "Request too large.",
@@ -386,6 +410,8 @@ TR_PAT = [
     (r"^(.+) = (.+) går inte att använda i en CREATE-sats\. Använd bara bokstäver, siffror och understreck, eller avmarkera att databas och användare skapas\.$",
      "$1 = $2 cannot be used in a CREATE statement. Use only letters, digits and underscores, or untick creating the database and user."),
     (r"^Databasfel: (.+)$", "Database error: $1"),
+    (r"^Igång sedan (.+)$", "Running since $1"), (r"^Tjänsten (.+) finns inte på den här datorn$", "The service $1 does not exist on this computer"),
+    (r"^FreeRADIUS är inte igång efter omstarten \(status (.+)\)\. Se journalctl -u (.+)\.$", "FreeRADIUS is not running after the restart (status $1). See journalctl -u $2."),
 ]
 
 # Phrases in generated documents (guide, install.sh, SQL file), error messages and the audit log. Longest first.
@@ -594,6 +620,12 @@ TR_DOC = {
     "accounting": "accounting", "inloggningslogg": "login log", "NAS i databasen": "NAS in the database", "användarinformation": "user information",
     "testdata": "test data", "standardregel": "default rule", "MAC-normalisering": "MAC normalisation", "inga lösenord i loggen": "no passwords in the log",
     "rensning": "cleanup", "systemd-tjänst": "systemd service",
+    "Låt panelen starta om FreeRADIUS (knappen i sidhuvudet)": "Let the panel restart FreeRADIUS (the button in the header)",
+    "Sudo-regeln tillåter bara exakt de två kommandona. Panelen kör konfigurationskontrollen först och startar inte om FreeRADIUS om den misslyckas. Kommandona styrs av FR_RESTART_COMMAND och FR_CHECK_COMMAND överst i radius_panel.py.":
+        "The sudo rule allows exactly those two commands. The panel runs the configuration check first and does not restart FreeRADIUS if it fails. The commands are set by FR_RESTART_COMMAND and FR_CHECK_COMMAND at the top of radius_panel.py.",
+    "# RADIUS-panel: låter panelen kontrollera konfigurationen och starta om FreeRADIUS": "# RADIUS-panel: lets the panel check the configuration and restart FreeRADIUS",
+    "panelen får starta om $SVC (/etc/sudoers.d/radius-panel)": "the panel may restart $SVC (/etc/sudoers.d/radius-panel)",
+    "sudoers-regeln godkändes inte av visudo. Omstart från panelen fungerar inte.": "visudo did not accept the sudoers rule. Restarting from the panel will not work.",
     # SQL file
     "-- FreeRADIUS 3.x – tom databas för RADIUS-panel": "-- FreeRADIUS 3.x – empty database for RADIUS-panel", " utifrån inställningarna i radius_panel.py": " from the settings in radius_panel.py",
     "-- Skapad ": "-- Created ", "-- Tabeller: ": "-- Tables: ", "-- Val: ": "-- Choices: ", "-- Importera som superanvändare:": "-- Import as superuser:",
@@ -618,7 +650,7 @@ TR_AUDIT = {
     "lösenord satt": "password set", "lösenord borttaget": "password removed", "omdöpt från": "renamed from", "spärrad": "disabled",
     "aktiverad": "enabled", "grupper: ": "groups: ", "kontroll: ": "check: ", "svar: ": "reply: ", " medlemmar": " members",
     "kortnamn ": "short name ", ", typ ": ", type ", " till ": " to ", ", svar ": ", reply ", "attribut: ": "attributes: ",
-    "släpp in okända MAB-klienter": "accept unknown MAB clients", "endast standardattribut": "default attributes only", "villkor: ": "conditions: ",
+    "släpp in okända MAB-klienter": "accept unknown MAB clients", "konfigurationen godkändes inte": "configuration not accepted", "endast standardattribut": "default attributes only", "villkor: ": "conditions: ",
     " spärrade användare skyddade med Fall-Through": " disabled users protected with Fall-Through",
     " togs bort efter 401 Unsupported Attribute. Panelen kommer ihåg det för ": " was removed after 401 Unsupported Attribute. The panel remembers this for ",
 }
@@ -2214,10 +2246,17 @@ EOF
 sudo systemctl daemon-reload
 sudo systemctl enable --now radius-panel
 journalctl -u radius-panel -f      # loggen"""
+        sudo_rule = """
+echo "radpanel ALL=(root) NOPASSWD: /usr/bin/systemctl restart @SVC@, /usr/sbin/@SVC@ -XC" \\
+  | sudo tee /etc/sudoers.d/radius-panel.tmp > /dev/null
+sudo visudo -cf /etc/sudoers.d/radius-panel.tmp && sudo install -m 440 /etc/sudoers.d/radius-panel.tmp /etc/sudoers.d/radius-panel
+sudo rm -f /etc/sudoers.d/radius-panel.tmp"""
         S.append({"id": "service", "title": "Kör panelen som tjänst",
                   "intro": "Panelen körs som en egen systemanvändare och startar automatiskt. Granskningsloggen hamnar i /opt/radius-panel.",
-                  "blocks": [{"label": "Användare, filer och systemd-tjänst", "code": g(unit)}],
+                  "blocks": [{"label": "Användare, filer och systemd-tjänst", "code": g(unit)},
+                             {"label": "Låt panelen starta om FreeRADIUS (knappen i sidhuvudet)", "code": g(sudo_rule)}],
                   "notes": ["radius_panel.py innehåller databasens lösenord och panelens administratörslösenord. Därför chmod 640.",
+                            "Sudo-regeln tillåter bara exakt de två kommandona. Panelen kör konfigurationskontrollen först och startar inte om FreeRADIUS om den misslyckas. Kommandona styrs av FR_RESTART_COMMAND och FR_CHECK_COMMAND överst i radius_panel.py.",
                             "Uppdatera panelen genom att ersätta filen och köra sudo systemctl restart radius-panel."]})
     if o["https"]:
         S.append({"id": "https", "title": "HTTPS framför panelen (nginx)",
@@ -2288,6 +2327,8 @@ def _packages(o):
         extra.append("eapoltest")
     if o["https"]:
         extra.append("nginx")
+    if o["service"]:
+        extra.append("sudo")
     return pk + " " + " ".join(extra)
 
 
@@ -2645,6 +2686,15 @@ Restart=on-failure
 [Install]
 WantedBy=multi-user.target
 RADIUS_PANEL_UNIT
+  SYSTEMCTL=$(command -v systemctl); FRBIN=$(command -v "$SVC" || echo "/usr/sbin/$SVC")
+  {{ echo "# RADIUS-panel: låter panelen kontrollera konfigurationen och starta om FreeRADIUS"
+    echo "radpanel ALL=(root) NOPASSWD: $SYSTEMCTL restart $SVC, $FRBIN -XC"; }} > /etc/sudoers.d/radius-panel.tmp
+  if visudo -cqf /etc/sudoers.d/radius-panel.tmp; then
+    chmod 440 /etc/sudoers.d/radius-panel.tmp && mv /etc/sudoers.d/radius-panel.tmp /etc/sudoers.d/radius-panel
+    ok "panelen får starta om $SVC (/etc/sudoers.d/radius-panel)"
+  else
+    rm -f /etc/sudoers.d/radius-panel.tmp; warn "sudoers-regeln godkändes inte av visudo. Omstart från panelen fungerar inte."
+  fi
   systemctl daemon-reload
   systemctl enable -q radius-panel
   systemctl restart radius-panel
@@ -2889,6 +2939,122 @@ def deauth_session(d, actor):
     return {"ok": True, "reply": name, "nas": nasip, "secretFrom": src, "sent": sent, "nasidFrom": nasid_src, "note": note}
 
 
+# ─────────────────────────────── Restarting FreeRADIUS ───────────────────────────────
+
+RLOCK = threading.Lock()
+NAS_CHANGED = [0.0]        # when a NAS client was last changed in the panel (epoch), to show that a restart is needed
+SUDO_DENIED = ("password is required", "a terminal is required", "not allowed to execute", "may not run sudo",
+               "is not in the sudoers file", "no tty present", "kräver ett lösenord", "finns inte i sudoers")
+
+
+def _priv(cmd):
+    """Drops the sudo prefix (and its options) when the panel already runs as root."""
+    cmd = [str(c) for c in cmd]
+    if cmd and cmd[0] == "sudo" and hasattr(os, "geteuid") and os.geteuid() == 0:
+        cmd = cmd[1:]
+        while cmd and cmd[0].startswith("-"):
+            cmd = cmd[1:]
+    return cmd
+
+
+def _runcmd(cmd, timeout):
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
+    except FileNotFoundError:
+        return 127, f"{cmd[0]}: kommandot finns inte"
+    except subprocess.TimeoutExpired:
+        return 124, f"{cmd[0]}: inget svar efter {timeout} sekunder"
+    return p.returncode, (p.stdout + "\n" + p.stderr).strip()
+
+
+def _which(prog, fallback):
+    return shutil.which(prog, path=os.environ.get("PATH", "") + ":/usr/sbin:/sbin:/usr/bin:/bin") or fallback
+
+
+def sudoers_rule():
+    try:
+        import pwd
+        user = pwd.getpwuid(os.geteuid()).pw_name
+    except Exception:
+        user = "radpanel"
+    cmds = []
+    if FR_RESTART_COMMAND:
+        c = [x for x in FR_RESTART_COMMAND if x not in ("sudo", "-n")]
+        cmds.append(" ".join([_which(c[0], "/usr/bin/" + c[0])] + c[1:]))
+    if FR_CHECK_COMMAND:
+        c = [x for x in FR_CHECK_COMMAND if x not in ("sudo", "-n")]
+        cmds.append(" ".join([_which(c[0], "/usr/sbin/" + c[0])] + c[1:]))
+    return f"{user} ALL=(root) NOPASSWD: " + ", ".join(cmds)
+
+
+def fr_status():
+    st = {"enabled": bool(FR_RESTART_COMMAND), "service": FR_SERVICE, "state": "unknown", "load": "", "since": None,
+          "needsRestart": False, "nasChanged": NAS_CHANGED[0] or None}
+    if not shutil.which("systemctl"):
+        return st
+    rc, out = _runcmd(["systemctl", "show", "-p", "LoadState", "-p", "ActiveState", "-p", "ActiveEnterTimestampMonotonic",
+                       "--", FR_SERVICE + ".service"], 10)
+    kv = dict(ln.split("=", 1) for ln in out.splitlines() if "=" in ln)
+    st["load"], st["state"] = kv.get("LoadState", ""), kv.get("ActiveState", "unknown")
+    if st["load"] == "not-found":
+        st["state"] = "not-found"
+    try:
+        mono = int(kv.get("ActiveEnterTimestampMonotonic", "0")) / 1e6
+        if mono and st["state"] in ("active", "reloading"):
+            st["since"] = round(time.time() - (time.clock_gettime(time.CLOCK_MONOTONIC) - mono))
+    except (ValueError, AttributeError, OSError):
+        pass
+    st["needsRestart"] = bool(NAS_CHANGED[0] and st["since"] and NAS_CHANGED[0] > st["since"])
+    return st
+
+
+def _tail(out, n=14):
+    lines = [ln for ln in out.splitlines() if ln.strip()]
+    return "\n".join(lines[-n:])
+
+
+def _fail(msg, out, cmd):
+    r = {"ok": False, "error": msg, "output": _tail(out)}
+    if cmd and cmd[0] == "sudo" and any(s in out.lower() for s in SUDO_DENIED):
+        r["error"] = ("Panelen saknar behörighet att köra kommandot. Lägg till regeln nedan i /etc/sudoers.d/radius-panel "
+                      "med sudo visudo -f /etc/sudoers.d/radius-panel och försök igen.")
+        r["hint"] = sudoers_rule()
+    return r
+
+
+def fr_restart(actor):
+    if not FR_RESTART_COMMAND:
+        raise UserError("Omstart från panelen är avstängd. Sätt FR_RESTART_COMMAND överst i radius_panel.py.")
+    if not RLOCK.acquire(blocking=False):
+        raise UserError("FreeRADIUS startas redan om.")
+    try:
+        if FR_CHECK_COMMAND:
+            rc, out = _runcmd(_priv(FR_CHECK_COMMAND), 60)
+            if rc != 0:
+                audit(actor, "omstart av FreeRADIUS avbruten", FR_SERVICE, "konfigurationen godkändes inte")
+                return _fail("Konfigurationen godkändes inte, så FreeRADIUS startades inte om. Rätta felet nedan och försök igen.",
+                             out, FR_CHECK_COMMAND)
+        rc, out = _runcmd(_priv(FR_RESTART_COMMAND), 90)
+        if rc != 0:
+            audit(actor, "omstart av FreeRADIUS misslyckades", FR_SERVICE)
+            return _fail("Omstarten misslyckades.", out, FR_RESTART_COMMAND)
+        time.sleep(1.5)
+        st = fr_status()
+        if st["state"] not in ("active", "activating", "reloading", "unknown"):
+            audit(actor, "omstart av FreeRADIUS misslyckades", FR_SERVICE, st["state"])
+            return {"ok": False, "error": f"FreeRADIUS är inte igång efter omstarten (status {st['state']}). Se journalctl -u {FR_SERVICE}.",
+                    "output": ""}
+        audit(actor, "FreeRADIUS omstartad", FR_SERVICE)
+        return dict(st, ok=True)
+    finally:
+        RLOCK.release()
+
+
+def nas_changed(result):
+    NAS_CHANGED[0] = time.time()
+    return result
+
+
 # ─────────────────────────────── Default rule (catch-all) ───────────────────────────────
 
 CATCHALL_MAB = [("Service-Type", "==", "Call-Check"), ("Auth-Type", ":=", "Accept")]
@@ -3038,6 +3204,7 @@ class H(http.server.BaseHTTPRequestHandler):
                 "pwTypes": PW_CREATE, "defaultPwType": DEFAULT_PASSWORD_TYPE, "defaultNasType": DEFAULT_NAS_TYPE,
                 "checkOps": CHECK_OPS, "replyOps": REPLY_OPS, "coaPort": COA_PORT,
                 "profile": DEFAULT_PROFILE, "profileGroup": DEFAULT_PROFILE_GROUP,
+                "frRestart": bool(FR_RESTART_COMMAND), "frService": FR_SERVICE,
                 "userinfo": bool(who) and has_col("userinfo", "username"),
                 "lang": self.lang(), "i18n": {"exact": TR_EN, "pat": TR_PAT} if self.lang() == "en" else None})
         if not who:
@@ -3055,6 +3222,7 @@ class H(http.server.BaseHTTPRequestHandler):
             "/api/dbstatus": lambda: db_status(),
             "/api/guide": lambda: (tr_guide if self.lang() == "en" else (lambda g: g))(eap_guide(guide_opts(qs))),
             "/api/catchall": lambda: get_catchall(),
+            "/api/radius/status": lambda: fr_status(),
         }
         if u.path == "/api/schema":
             if qs.get("dialect") and not qs.get("db"):
@@ -3127,8 +3295,9 @@ class H(http.server.BaseHTTPRequestHandler):
             "/api/user/delete": lambda: delete_user(d, who),
             "/api/group/save": lambda: {"name": save_group(d, who)},
             "/api/group/delete": lambda: delete_group(d, who),
-            "/api/nas/save": lambda: save_nas(d, who),
-            "/api/nas/delete": lambda: delete_nas(d, who),
+            "/api/nas/save": lambda: nas_changed(save_nas(d, who)),
+            "/api/nas/delete": lambda: nas_changed(delete_nas(d, who)),
+            "/api/radius/restart": lambda: fr_restart(who),
             "/api/session/close": lambda: close_session(d, who),
             "/api/session/deauth": lambda: deauth_session(d, who),
             "/api/catchall/save": lambda: save_catchall(d, who),
@@ -3204,6 +3373,13 @@ button,input,select,textarea{font:inherit;color:inherit}
 .tools{display:flex;gap:6px;align-items:center}
 .icon{width:34px;height:34px;display:grid;place-items:center;border:1px solid var(--line);border-radius:var(--r-s);background:var(--surface);cursor:pointer;color:var(--ink-2)}
 .icon:hover{border-color:var(--accent);color:var(--accent)}
+.icon{position:relative}
+.icon.need{color:var(--warn);border-color:var(--warn)}
+.icon.need::after{content:"";position:absolute;top:-4px;right:-4px;width:10px;height:10px;border-radius:50%;background:var(--warn);border:2px solid var(--surface)}
+.frst{display:flex;align-items:center;gap:9px;margin:12px 0 4px;padding:10px 12px;border:1px solid var(--line);border-radius:var(--r-s);background:var(--surface-2)}
+.frst .dot{width:10px;height:10px;border-radius:50%;background:var(--gone);flex:none}
+.frst .dot.ok{background:var(--ok)}.frst .dot.bad{background:var(--bad)}
+.frout{max-height:220px;overflow:auto;white-space:pre-wrap;background:var(--sunken);border:1px solid var(--line);border-radius:var(--r-s);padding:9px 11px;margin:6px 0 0}
 main{padding:22px clamp(14px,3vw,32px) 56px;max-width:1520px;margin:0 auto}
 
 /* ── Buttons and fields ── */
@@ -3558,6 +3734,7 @@ dl.kv dt{color:var(--muted)}dl.kv dd{margin:0;overflow-wrap:anywhere}
   <button class="icon live" id="live" aria-pressed="false" aria-label="Live-uppdatering"><span class="ldot"></span></button>
   <button class="icon" id="dbbtn" title="Databas och SQL-schema" aria-label="Databas" aria-pressed="false"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14c0 1.7 3.6 3 8 3s8-1.3 8-3V5"/><path d="M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"/></svg></button>
   <button class="icon" id="reload" title="Uppdatera" aria-label="Uppdatera"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/><path d="M21 3v5h-5"/></svg></button>
+  <button class="icon" id="frbtn" hidden title="Starta om FreeRADIUS" aria-label="Starta om FreeRADIUS"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v8"/><path d="M6.3 6.3a8 8 0 1 0 11.4 0"/></svg></button>
   <div class="menuwrap"><button class="icon" id="theme" title="Tema" aria-label="Tema" aria-haspopup="menu" aria-expanded="false"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 3v18a9 9 0 0 0 0-18z" fill="currentColor"/></svg></button>
    <div class="menu" id="themeMenu" role="menu" hidden>
     <button role="menuitemradio" data-theme="system"><span class="ck"></span>Följ systemet</button>
@@ -3693,7 +3870,7 @@ function genPw(n=16){const a="ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz2
 function modal(html,init){
  return new Promise(res=>{
   const d=$("#dlg");let done=false;const fin=v=>{if(done)return;done=true;d.close();res(v)};
-  d.innerHTML=html;d.onclose=()=>fin(null);
+  d.innerHTML=html;d.onclose=()=>{if(!d.open)fin(null)};
   $$("[data-cancel]",d).forEach(b=>b.onclick=()=>fin(null));
   init(d,fin);d.showModal();
   const f=d.querySelector("input,select,textarea");if(f)f.focus();
@@ -4200,19 +4377,20 @@ async function vNas(){
  view('<p class="muted">Hämtar…</p>');
  let l;try{l=S.nas=await api("/api/nas")}catch(e){return errView(e)}
  view(`<div class="panel"><div class="ph">NAS-klienter<span class="badge nas">${l.length}</span><span class="sp"></span><button class="btn pri sm" id="nnew">${ICON.plus} Ny NAS-klient</button></div>
-  <div class="note warn">FreeRADIUS läser tabellen <span class="mono">nas</span> bara om <span class="mono">read_clients = yes</span> i mods-available/sql, och bara vid start. Starta om FreeRADIUS efter ändringar (<span class="mono">systemctl restart freeradius</span>).</div>
+  <div class="note warn">FreeRADIUS läser tabellen <span class="mono">nas</span> bara om <span class="mono">read_clients = yes</span> i mods-available/sql, och bara vid start. ${CFG.frRestart?'Starta om FreeRADIUS efter ändringar. <button class="link" id="nfr">Starta om nu</button>':`Starta om FreeRADIUS efter ändringar (<span class="mono">systemctl restart ${esc(CFG.frService)}</span>).`}</div>
   ${l.length?`<div class="sc"><table class="t"><thead><tr><th>Adress</th><th>Kortnamn</th><th>Typ</th><th>Hemlighet</th><th>Beskrivning</th><th></th></tr></thead><tbody>
   ${l.map(n=>`<tr><td class="mono">${esc(n.nasname)}</td><td>${esc(n.shortname||"")}</td><td><span class="badge">${esc(n.type||"")}</span></td>
    <td><span class="secret"><span class="mono" data-sec="${n.id}">••••••••</span><button class="link" data-rev="${n.id}">visa</button></span></td>
    <td class="muted">${esc(n.description||"")}</td><td class="num"><button class="btn sm" data-edit="${n.id}">Ändra</button> <button class="btn sm bad" data-del="${n.id}">Ta bort</button></td></tr>`).join("")}
   </tbody></table></div>`:'<p class="empty">Inga NAS-klienter i databasen. Klienter i clients.conf visas inte här.</p>'}</div>`);
  $("#nnew").onclick=()=>nasForm();
+ if($("#nfr"))$("#nfr").onclick=()=>frDialog();
  $("#view").onclick=async e=>{const t=e.target.closest("[data-edit],[data-del],[data-rev]");if(!t)return;
   const n=l.find(x=>String(x.id)===(t.dataset.edit||t.dataset.del||t.dataset.rev));
   if(t.dataset.rev){const s=$(`[data-sec="${n.id}"]`),show=s.textContent.startsWith("•");s.textContent=show?n.secret:"••••••••";t.textContent=show?"dölj":"visa"}
   else if(t.dataset.edit)nasForm(n);
   else if(await confirmBox("Ta bort NAS-klient",`<span class="mono">${esc(n.nasname)}</span> (${esc(n.shortname||"")}) tas bort. Gäller efter omstart av FreeRADIUS.`)){
-   try{await api("/api/nas/delete",{id:n.id});toast("NAS-klienten togs bort.");vNas()}catch(x){toast(x.message,true)}}};
+   try{await api("/api/nas/delete",{id:n.id});toast("NAS-klienten togs bort.");vNas();if(CFG.frRestart)frDialog("nas")}catch(x){toast(x.message,true)}}};
 }
 async function nasForm(n){
  const ok=await modal(`<form method="dialog" autocomplete="off"><h2>${n?"Ändra NAS-klient":"Ny NAS-klient"}</h2>
@@ -4232,7 +4410,43 @@ async function nasForm(n){
    try{await api("/api/nas/save",{id:n?n.id:null,nasname:$("#nn").value.trim(),shortname:$("#ns").value.trim(),type:$("#nt").value.trim(),
     ports:$("#np").value,secret:$("#nsec").value,description:$("#nd").value,server:$("#nv").value,community:n?n.community:null});fin(true)}
    catch(x){$("#nerr").textContent=x.message}}});
- if(ok){toast(n?"NAS-klienten sparades. Starta om FreeRADIUS.":"NAS-klienten lades till. Starta om FreeRADIUS.");vNas()}
+ if(ok&&CFG.frRestart){toast(n?"NAS-klienten sparades.":"NAS-klienten lades till.");vNas();frDialog("nas")}
+ else if(ok){toast(n?"NAS-klienten sparades. Starta om FreeRADIUS.":"NAS-klienten lades till. Starta om FreeRADIUS.");vNas()}
+}
+
+/* ── Restarting FreeRADIUS ── */
+async function frStatus(){
+ if(!CFG.frRestart)return null;
+ try{const s=S.fr=await api("/api/radius/status");const b=$("#frbtn");b.classList.toggle("need",!!s.needsRestart);
+  b.title=s.needsRestart?"Starta om FreeRADIUS – NAS-klienter har ändrats sedan start":"Starta om FreeRADIUS";return s}catch(e){return null}}
+function frState(s){
+ const t=s.since?new Date(s.since*1000).toLocaleString(LOCALE,{dateStyle:"medium",timeStyle:"short"}):"";
+ if(s.state==="active")return["ok",t?`Igång sedan ${t}`:"Igång"];
+ if(s.state==="activating"||s.state==="reloading")return["","Startar"];
+ if(s.state==="failed")return["bad","Har stoppats av ett fel"];
+ if(s.state==="inactive")return["bad","Stoppad"];
+ if(s.state==="not-found")return["bad",`Tjänsten ${s.service} finns inte på den här datorn`];
+ return["","Status okänd"];
+}
+async function frDialog(reason){
+ const s=await frStatus()||{state:"unknown",service:CFG.frService};
+ const [cls,txt]=frState(s);
+ const why=reason==="nas"?"FreeRADIUS läser NAS-klienterna bara vid start. Ändringen gäller efter en omstart."
+  :s.needsRestart?"NAS-klienter har ändrats sedan FreeRADIUS startade.":"";
+ await modal(`<form method="dialog"><h2>Starta om FreeRADIUS</h2>${why?`<p style="margin:6px 0 0">${why}</p>`:""}
+  <div class="frst"><span class="dot ${cls}"></span><span><b>${esc(s.service||CFG.frService)}</b> · <span>${esc(txt)}</span></span></div>
+  <p class="hint">Konfigurationen kontrolleras först. Om den innehåller fel startas FreeRADIUS inte om.</p>
+  <p class="hint">Under omstarten, några sekunder, besvaras inga RADIUS-förfrågningar. Switchar och accesspunkter skickar om, men pågående EAP-inloggningar kan behöva börja om.</p>
+  <div id="frerr" hidden><p class="err" id="frmsg"></p><pre class="mono frout" id="frout"></pre></div>
+  <div class="dacts"><button type="button" class="btn" data-cancel>${reason==="nas"?"Senare":"Avbryt"}</button><button class="btn pri" id="frgo"${s.state==="not-found"?" disabled":""}>Starta om nu</button></div></form>`,
+ (d,fin)=>{d.querySelector("form").onsubmit=async e=>{e.preventDefault();const b=$("#frgo");if(b.disabled)return;
+  b.disabled=true;b.textContent="Startar om…";$("#frerr").hidden=true;
+  try{const r=await api("/api/radius/restart",{});
+   if(r.ok){fin(true);toast("FreeRADIUS startades om.");frStatus();return}
+   $("#frmsg").textContent=r.error;const out=[r.hint,r.output].filter(Boolean).join("\n\n");
+   $("#frout").textContent=out;$("#frout").hidden=!out;$("#frerr").hidden=false}
+  catch(x){$("#frmsg").textContent=x.message;$("#frout").hidden=true;$("#frerr").hidden=false}
+  b.disabled=false;b.textContent="Försök igen";frStatus()}});
 }
 
 /* ── Paged lists ── */
@@ -4517,6 +4731,7 @@ function setLive(on){S.live=on;try{localStorage.setItem("rp-live",on?"1":"0")}ca
 async function liveTick(){
  if(document.hidden||$("#dlg").open||S.dirty||!$("#app")||$("#app").hidden)return;
  try{await refreshLists()}catch(e){return}
+ frStatus();
  if(S.liveHook)try{S.liveHook()}catch(e){}
 }
 setInterval(()=>$$("[data-live]").forEach(e=>e.textContent=liveDur(e.dataset.live)),10000);
@@ -4538,6 +4753,7 @@ async function boot(){
  $("#dbinfo").textContent=`${CFG.db.type} · ${CFG.db.name}`;
  $("#attrList").innerHTML=ATTRS.map(a=>`<option value="${a}">`).join("");
  try{await refreshLists()}catch(e){toast(e.message,true)}
+ $("#frbtn").hidden=!CFG.frRestart;$("#frbtn").onclick=()=>frDialog();frStatus();
  let lv=true;try{lv=localStorage.getItem("rp-live")!=="0"}catch(e){}setLive(lv);
  route();
 }
